@@ -14,6 +14,7 @@ By default it turns on **English** whenever you switch to any app, and **Russian
 
 - Switches to a default layout (English) whenever the active app changes.
 - Per-app rules, for example Russian in Telegram and Mattermost, or any other language in any app.
+- macOS: also switches to the default layout when the Cmd+Space search (Spotlight) opens, and restores the previous app's layout when it closes.
 - An ignore list for apps where the layout should be left alone (Spotlight, Raycast, Alfred, …).
 - macOS menu bar icon with **Pause / Resume**, **About** and **Quit**.
 - No special permissions needed on macOS: no Accessibility or Input Monitoring access.
@@ -117,7 +118,7 @@ Run `keyninja list` to see the layouts you can use.
 
 ## How it works
 
-- **macOS:** listens for `NSWorkspaceDidActivateApplicationNotification` and switches the input source with the Text Input Sources API (`TISSelectInputSource`).
+- **macOS:** listens for `NSWorkspaceDidActivateApplicationNotification` and switches the input source with the Text Input Sources API (`TISSelectInputSource`). The Cmd+Space search panel does not activate an app, so KeyNinja checks the on-screen window list every 700 ms for a Spotlight window (drawn by the Siri process, `com.apple.campo`, on macOS 27). The layout therefore changes up to about 0.8 s after the panel opens. To leave the layout alone in the search panel, add `com.apple.Spotlight` to `ignore`.
 - **Linux (X11):** watches the `_NET_ACTIVE_WINDOW` property on the root window and locks the XKB group.
 
 ## Building from source
