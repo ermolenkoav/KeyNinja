@@ -5,18 +5,26 @@ mod menubar;
 use crate::Switcher;
 use block2::RcBlock;
 use core_foundation::base::TCFType;
+use core_foundation::runloop::{CFRunLoop, CFRunLoopTimer, kCFRunLoopCommonModes};
 use core_foundation::string::{CFString, CFStringRef};
 use core_foundation_sys::array::{CFArrayGetCount, CFArrayGetValueAtIndex, CFArrayRef};
 use core_foundation_sys::base::{CFEqual, CFGetTypeID, CFRelease, CFTypeRef};
-use core_foundation_sys::dictionary::CFDictionaryRef;
-use core_foundation_sys::number::{CFBooleanGetTypeID, CFBooleanGetValue, CFBooleanRef};
+use core_foundation_sys::date::CFAbsoluteTimeGetCurrent;
+use core_foundation_sys::dictionary::{CFDictionaryGetValue, CFDictionaryRef};
+use core_foundation_sys::number::{
+    CFBooleanGetTypeID, CFBooleanGetValue, CFBooleanRef, CFNumberGetTypeID, CFNumberGetValue, CFNumberRef,
+    kCFNumberSInt32Type,
+};
+use core_foundation_sys::runloop::{CFRunLoopTimerContext, CFRunLoopTimerRef, CFRunLoopTimerSetTolerance};
 use core_foundation_sys::string::CFStringGetTypeID;
 use objc2::MainThreadMarker;
+use objc2::rc::Retained;
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSRunningApplication, NSWorkspace,
     NSWorkspaceApplicationKey, NSWorkspaceDidActivateApplicationNotification,
 };
-use objc2_foundation::{NSNotification, NSOperationQueue};
+use objc2_foundation::{NSNotification, NSOperationQueue, NSString};
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::path::Path;
 use std::ptr::NonNull;
@@ -39,6 +47,14 @@ unsafe extern "C" {
     static kTISCategoryKeyboardInputSource: CFStringRef;
 }
 
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> CFArrayRef;
+    static kCGWindowOwnerPID: CFStringRef;
+}
+
+const CG_WINDOW_LIST_ON_SCREEN_ONLY: u32 = 1 << 0;
+const CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: u32 = 1 << 4;
 struct Source {
     raw: TISInputSourceRef,
     id: String,
@@ -190,6 +206,7 @@ pub fn run(switcher: Switcher) -> Result<(), String> {
     let _menu = menubar::MenuBar::install(mtm, switcher.clone());
 
     apply_frontmost(&switcher);
+    watch_launchers(switcher.clone());
 
     let workspace = NSWorkspace::sharedWorkspace();
     let observer_switcher = switcher.clone();
@@ -224,6 +241,101 @@ fn apply_frontmost(switcher: &Switcher) {
     if let Some(app) = NSWorkspace::sharedWorkspace().frontmostApplication() {
         handle(switcher, &app);
     }
+}
+
+/// System search panels opened with Cmd+Space. They are non-activating panels,
+/// so no activation notification is posted when they appear. macOS 27 draws the
+/// Cmd+Space search bar from the Siri process (`com.apple.campo`); older versions
+/// use Spotlight.
+const LAUNCHERS: &[&str] = &["com.apple.campo", "com.apple.Spotlight"];
+
+/// How often the screen is checked for a launcher panel. Without Accessibility
+/// access there is no notification for these panels, so they are polled
+/// (one window list query costs about 0.5 ms).
+const LAUNCHER_POLL_SECS: f64 = 0.7;
+
+/// Returns the launcher whose panel is on screen, if any.
+fn visible_launcher() -> Option<Retained<NSRunningApplication>> {
+    let apps: Vec<_> = LAUNCHERS
+        .iter()
+        .flat_map(|id| NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(id)).to_vec())
+        .collect();
+    if apps.is_empty() {
+        return None;
+    }
+    unsafe {
+        let windows = CGWindowListCopyWindowInfo(
+            CG_WINDOW_LIST_ON_SCREEN_ONLY | CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+            0,
+        );
+        if windows.is_null() {
+            return None;
+        }
+        let mut found = None;
+        for i in 0..CFArrayGetCount(windows) {
+            let info = CFArrayGetValueAtIndex(windows, i) as CFDictionaryRef;
+            let pid = CFDictionaryGetValue(info, kCGWindowOwnerPID as *const c_void);
+            if pid.is_null() || CFGetTypeID(pid) != CFNumberGetTypeID() {
+                continue;
+            }
+            let mut pid_value: i32 = 0;
+            if !CFNumberGetValue(pid as CFNumberRef, kCFNumberSInt32Type, &mut pid_value as *mut i32 as *mut c_void) {
+                continue;
+            }
+            if let Some(app) = apps.iter().find(|a| a.processIdentifier() == pid_value) {
+                found = Some(app.clone());
+                break;
+            }
+        }
+        CFRelease(windows as CFTypeRef);
+        found
+    }
+}
+
+struct LauncherWatch {
+    switcher: Rc<Switcher>,
+    visible: Cell<bool>,
+}
+
+extern "C" fn launcher_tick(_timer: CFRunLoopTimerRef, info: *mut c_void) {
+    let watch = unsafe { &*(info as *const LauncherWatch) };
+    let launcher = visible_launcher();
+    if launcher.is_some() == watch.visible.get() {
+        return;
+    }
+    watch.visible.set(launcher.is_some());
+    match launcher {
+        // Treat the panel like an activated app. "com.apple.Spotlight" is added so
+        // that rules and the ignore list written for Spotlight keep working.
+        Some(app) => {
+            let (bundle, name) = app_ids(&app);
+            watch.switcher.on_activate(&[&bundle, &name, "com.apple.Spotlight"], select);
+        }
+        // Panel closed without switching apps: restore the layout of the app underneath.
+        None => apply_frontmost(&watch.switcher),
+    }
+}
+
+/// Starts polling for launcher panels on the main run loop. Runs for the whole process lifetime.
+fn watch_launchers(switcher: Rc<Switcher>) {
+    let watch = Box::into_raw(Box::new(LauncherWatch { switcher, visible: Cell::new(false) }));
+    let mut ctx = CFRunLoopTimerContext {
+        version: 0,
+        info: watch as *mut c_void,
+        retain: None,
+        release: None,
+        copyDescription: None,
+    };
+    let timer = CFRunLoopTimer::new(
+        unsafe { CFAbsoluteTimeGetCurrent() } + LAUNCHER_POLL_SECS,
+        LAUNCHER_POLL_SECS,
+        0,
+        0,
+        launcher_tick,
+        &mut ctx,
+    );
+    unsafe { CFRunLoopTimerSetTolerance(timer.as_concrete_TypeRef(), 0.1) };
+    CFRunLoop::get_main().add_timer(&timer, unsafe { kCFRunLoopCommonModes });
 }
 
 pub fn list() -> Result<(), String> {
