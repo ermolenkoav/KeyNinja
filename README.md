@@ -4,27 +4,21 @@ KeyNinja switches your keyboard layout automatically when you switch between app
 
 By default it turns on **English** whenever you switch to any app, and **Russian** when you switch to **Telegram** or **Mattermost**. Both the rules and the layouts can be changed in a small config file.
 
-| Platform      | Status                                                |
-|---------------|-------------------------------------------------------|
-| macOS 11+     | ✅ Supported, with a menu bar icon                    |
-| Linux (X11)   | ✅ Supported, runs from the terminal (no tray icon yet) |
-| Linux (Wayland) | 🚧 Not supported yet (planned)                      |
+Requires a Mac with Apple silicon and macOS 27.
 
 ## Features
 
 - Switches to a default layout (English) whenever the active app changes.
 - Per-app rules, for example Russian in Telegram and Mattermost, or any other language in any app.
-- macOS: also switches to the default layout when the Cmd+Space search (Spotlight) opens, and restores the previous app's layout when it closes.
-- An ignore list for apps where the layout should be left alone (Spotlight, Raycast, Alfred, …).
-- macOS menu bar icon with **Pause / Resume**, **About** and **Quit**.
-- No special permissions needed on macOS: no Accessibility or Input Monitoring access.
+- Also switches to the default layout when the Cmd+Space search opens, and restores the layout you had before when it closes.
+- An ignore list for apps where the layout should be left alone (the search panel, Raycast, Alfred, …).
+- Menu bar icon with **Pause / Resume**, **About** and **Quit**.
+- No special permissions needed: no Accessibility or Input Monitoring access.
 - One small native binary written in Rust.
 
 ## Installation
 
-### macOS
-
-Requires [Rust](https://rustup.rs).
+Requires [Rust](https://rustup.rs) 1.89 or newer.
 
 ```sh
 git clone https://github.com/ermolenkoav/KeyNinja.git
@@ -36,20 +30,19 @@ open /Applications/KeyNinja.app
 
 The app shows up only in the menu bar, not in the Dock.
 
-If you downloaded a prebuilt `KeyNinja.app` from the Releases page, macOS may block it because it is not notarized. Either right-click the app and choose **Open**, or run:
+If you downloaded a prebuilt `KeyNinja.app` from the Releases page, macOS may block it because it is not notarized. Either try to open it once and then click **Open Anyway** in *System Settings → Privacy & Security*, or run:
 
 ```sh
 xattr -dr com.apple.quarantine /Applications/KeyNinja.app
 ```
 
-### Linux (X11)
+## Usage
+
+The command-line tool is the binary inside the app. To call it as `keyninja`, add an alias to `~/.zshrc`:
 
 ```sh
-cargo build --release
-./target/release/keyninja
+alias keyninja=/Applications/KeyNinja.app/Contents/MacOS/keyninja
 ```
-
-## Usage
 
 ```
 keyninja [run] [-c <config>] [-v]   run (default)
@@ -66,8 +59,9 @@ Options:
 
 ### Start at login
 
-- **macOS:** add `KeyNinja.app` under *System Settings → General → Login Items*, or run `keyninja install`. The latter installs a LaunchAgent (`~/Library/LaunchAgents/com.keyninja.agent.plist`) and logs to `/tmp/keyninja.log`.
-- **Linux:** `keyninja install` creates `~/.config/autostart/keyninja.desktop`.
+Add `KeyNinja.app` under *System Settings → General → Login Items*, or run `keyninja install`. The latter installs a LaunchAgent (`~/Library/LaunchAgents/com.keyninja.agent.plist`) and logs to `~/Library/Logs/KeyNinja.log`. launchd restarts KeyNinja after a crash, but not after **Quit**.
+
+Only one KeyNinja runs per user; a second copy exits right away with the message `already running`.
 
 ## Configuration
 
@@ -77,55 +71,54 @@ The config file is created on first run at `~/.config/keyninja/config.toml` (or 
 # Layout used for every app that does not match a rule.
 default = "en"
 
-# Delay before switching, in ms. Increase to 50–150 if an app overrides the layout itself.
+# Delay before switching, in ms.
 delay_ms = 0
 
-# Apps where KeyNinja does nothing.
-ignore = ["com.apple.Spotlight", "Raycast"]
+# Apps where KeyNinja leaves the layout alone.
+ignore = []
 
 [[rule]]
 apps = ["telegram", "mattermost"]
 layout = "ru"
-
-[[rule]]
-apps = ["com.example.GermanApp"]
-layout = "de"
 ```
 
-Restart KeyNinja after editing the config.
+- `default`: remove it to leave the layout alone in apps without a rule.
+- `delay_ms`: increase to 50–150 if an app overrides the layout itself. The maximum is 2000.
+- `ignore`: for example `["com.apple.campo", "Raycast", "Alfred"]`, where `com.apple.campo` is the Cmd+Space search panel. It takes precedence over the rules.
+- `[[rule]]`: add as many as you need, each with its own `apps` and `layout`.
+
+Unknown keys are treated as errors, so a typo does not go unnoticed. Restart KeyNinja after editing the config.
 
 ### Matching apps
 
-Each entry in `apps` is matched **case-insensitively as a substring** against:
+Each entry in `apps` and `ignore` is matched **case-insensitively as a substring** against the bundle identifier (`ru.keepcoder.Telegram`) and the app name (`Telegram`).
 
-- **macOS:** the bundle identifier (`ru.keepcoder.Telegram`) and the app name (`Telegram`)
-- **Linux:** the window's `WM_CLASS` (`telegram-desktop`, `TelegramDesktop`)
-
-Rules are checked from top to bottom and the first match wins. Run `keyninja -v` to see the identifiers of each app you switch to.
+Rules are checked from top to bottom and the first match wins. To see the identifiers of each app you switch to, quit KeyNinja and run `keyninja -v` in a terminal.
 
 ### Specifying a layout
 
 Run `keyninja list` to see the layouts you can use.
 
-- **macOS:** a language code (`en`, `ru`, `de`), a layout name (`ABC`, `Russian - PC`) or a full input source ID (`com.apple.keylayout.Russian`). The layout must be enabled in *System Settings → Keyboard → Input Sources*.
-- **Linux:** a layout or language code (`us`, `en`, `ru`, `de`) or an XKB group number (`0`–`3`). The layout must be configured in your X11 session (for example `setxkbmap us,ru`).
+Use a language code (`en`, `ru`, `de`), a layout name (`ABC`, `Russian - PC`) or a full input source ID (`com.apple.keylayout.Russian`). The layout must be enabled in *System Settings → Keyboard → Input Sources*.
 
 ## Troubleshooting
 
 - **The layout switches but then changes back.** Turn off *System Settings → Keyboard → Input Sources → "Automatically switch to a document's input source"*, or set `delay_ms` to around `100`.
-- **A warning that a layout was not found.** Check the value against `keyninja list`.
-- **Linux: KeyNinja exits saying Wayland is not supported.** Log in to an X11 (Xorg) session for now.
+- **"KeyNinja could not start".** Usually an error in the config file; the message shows the line. Fix it and open KeyNinja again. In a terminal the same error is printed to stderr.
+- **A warning that a layout was not found** (in the terminal or the log). Check the value against `keyninja list`.
 
 ## How it works
 
-- **macOS:** listens for `NSWorkspaceDidActivateApplicationNotification` and switches the input source with the Text Input Sources API (`TISSelectInputSource`). The Cmd+Space search panel does not activate an app, so KeyNinja checks the on-screen window list every 700 ms for a Spotlight window (drawn by the Siri process, `com.apple.campo`, on macOS 27). The layout therefore changes up to about 0.8 s after the panel opens. To leave the layout alone in the search panel, add `com.apple.Spotlight` to `ignore`.
-- **Linux (X11):** watches the `_NET_ACTIVE_WINDOW` property on the root window and locks the XKB group.
+KeyNinja listens for `NSWorkspaceDidActivateApplicationNotification` and switches the input source with the Text Input Sources API (`TISSelectInputSource`).
+
+The Cmd+Space search panel does not activate an app, so KeyNinja checks the on-screen window list every 700 ms for a window of the Siri process (`com.apple.campo`), which draws it. The panel follows the same rules as an app, and the layout changes up to about 0.8 s after it opens. When the panel closes, the layout that was active before it is restored, unless you opened another app with its own rule. To leave the layout alone in the search panel, add `com.apple.campo` to `ignore`.
 
 ## Building from source
 
 ```sh
 cargo build --release      # binary: target/release/keyninja
 cargo test
+./scripts/bundle-macos.sh  # app: target/KeyNinja.app
 ```
 
 ## License

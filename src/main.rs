@@ -1,19 +1,11 @@
+mod agent;
 mod config;
-
-#[cfg(target_os = "linux")]
-mod linux;
-#[cfg(target_os = "linux")]
-use linux as platform;
-
-#[cfg(target_os = "macos")]
 mod macos;
-#[cfg(target_os = "macos")]
-use macos as platform;
+mod switcher;
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-compile_error!("KeyNinja supports only macOS and Linux");
+#[cfg(not(target_os = "macos"))]
+compile_error!("KeyNinja supports only macOS");
 
-use config::{Action, Config};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -31,46 +23,6 @@ Options:
   -c, --config <path>   config file (default: ~/.config/keyninja/config.toml)
   -v, --verbose         log every app switch and layout change
 ";
-
-/// Shared handler used by the platform backends.
-pub struct Switcher {
-    pub config: Config,
-    pub config_path: PathBuf,
-    pub verbose: bool,
-    /// Paused from the menu: events still arrive, but the layout is left alone.
-    pub paused: std::cell::Cell<bool>,
-}
-
-impl Switcher {
-    /// Called by the backend when an application is activated.
-    /// `ids` are the app identifiers, `select` switches the layout.
-    pub fn on_activate(&self, ids: &[&str], select: impl FnOnce(&str) -> Result<bool, String>) {
-        if self.paused.get() {
-            if self.verbose {
-                eprintln!("[{}] paused", ids.join(" | "));
-            }
-            return;
-        }
-        let Action::Switch(layout) = self.config.action_for(ids) else {
-            if self.verbose {
-                eprintln!("[{}] ignored", ids.join(" | "));
-            }
-            return;
-        };
-        if self.config.delay_ms > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(self.config.delay_ms));
-        }
-        match select(layout) {
-            Ok(changed) if self.verbose => eprintln!(
-                "[{}] -> {layout}{}",
-                ids.join(" | "),
-                if changed { "" } else { " (already active)" }
-            ),
-            Ok(_) => {}
-            Err(e) => eprintln!("keyninja: [{}] failed to switch to '{layout}': {e}", ids.join(" | ")),
-        }
-    }
-}
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
@@ -104,21 +56,23 @@ fn main() -> ExitCode {
             if verbose {
                 eprintln!("keyninja: config {}", config_path.display());
             }
-            platform::run(Switcher {
-                config,
-                config_path: config_path.clone(),
-                verbose,
-                paused: Default::default(),
-            })
+            macos::run(config, config_path.clone(), verbose)
         }),
-        "list" => platform::list(),
+        "list" => macos::list(),
         "config" => config::load_or_create(&config_path).map(|_| println!("{}", config_path.display())),
-        "install" => platform::install(&config_path),
-        "uninstall" => platform::uninstall(),
+        "install" => agent::install(&config_path),
+        "uninstall" => agent::uninstall(),
         other => Err(format!("unknown command '{other}'\n\n{USAGE}")),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
+        // Started from Finder or at login: stderr is invisible, and a non-zero exit
+        // would make launchd restart us forever.
+        Err(e) if cmd == "run" && agent::started_by_launchd() => {
+            eprintln!("keyninja: {e}");
+            macos::show_error(&e);
+            ExitCode::SUCCESS
+        }
         Err(e) => fail(&e),
     }
 }

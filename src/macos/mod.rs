@@ -2,31 +2,29 @@
 
 mod menubar;
 
-use crate::Switcher;
+use crate::config::Config;
+use crate::switcher::{App, Outcome, Switcher};
 use block2::RcBlock;
 use core_foundation::base::TCFType;
-use core_foundation::runloop::{CFRunLoop, CFRunLoopTimer, kCFRunLoopCommonModes};
 use core_foundation::string::{CFString, CFStringRef};
 use core_foundation_sys::array::{CFArrayGetCount, CFArrayGetValueAtIndex, CFArrayRef};
 use core_foundation_sys::base::{CFEqual, CFGetTypeID, CFRelease, CFTypeRef};
-use core_foundation_sys::date::CFAbsoluteTimeGetCurrent;
 use core_foundation_sys::dictionary::{CFDictionaryGetValue, CFDictionaryRef};
 use core_foundation_sys::number::{
     CFBooleanGetTypeID, CFBooleanGetValue, CFBooleanRef, CFNumberGetTypeID, CFNumberGetValue, CFNumberRef,
     kCFNumberSInt32Type,
 };
-use core_foundation_sys::runloop::{CFRunLoopTimerContext, CFRunLoopTimerRef, CFRunLoopTimerSetTolerance};
 use core_foundation_sys::string::CFStringGetTypeID;
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSRunningApplication, NSWorkspace,
+    NSAlert, NSApplication, NSApplicationActivationPolicy, NSRunningApplication, NSWorkspace,
     NSWorkspaceApplicationKey, NSWorkspaceDidActivateApplicationNotification,
 };
-use objc2_foundation::{NSNotification, NSOperationQueue, NSString};
-use std::cell::Cell;
+use objc2_foundation::{NSNotification, NSOperationQueue, NSRunLoop, NSRunLoopCommonModes, NSString, NSTimer};
+use std::cell::RefCell;
 use std::ffi::c_void;
-use std::path::Path;
+use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::rc::Rc;
 
@@ -55,6 +53,7 @@ unsafe extern "C" {
 
 const CG_WINDOW_LIST_ON_SCREEN_ONLY: u32 = 1 << 0;
 const CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: u32 = 1 << 4;
+
 struct Source {
     raw: TISInputSourceRef,
     id: String,
@@ -121,16 +120,20 @@ impl SourceList {
         }
     }
 
-    /// Lookup order: exact ID -> name -> primary language -> any language.
     fn find(&self, spec: &str) -> Option<&Source> {
-        let eq = |a: &str| a.eq_ignore_ascii_case(spec);
-        self.items
-            .iter()
-            .find(|s| eq(&s.id))
-            .or_else(|| self.items.iter().find(|s| eq(&s.name)))
-            .or_else(|| self.items.iter().find(|s| s.langs.first().is_some_and(|l| eq(l))))
-            .or_else(|| self.items.iter().find(|s| s.langs.iter().any(|l| eq(l))))
+        find(&self.items, spec)
     }
+}
+
+/// Lookup order: exact ID -> name -> primary language -> any language.
+fn find<'a>(items: &'a [Source], spec: &str) -> Option<&'a Source> {
+    let eq = |a: &str| a.eq_ignore_ascii_case(spec);
+    items
+        .iter()
+        .find(|s| eq(&s.id))
+        .or_else(|| items.iter().find(|s| eq(&s.name)))
+        .or_else(|| items.iter().find(|s| s.langs.first().is_some_and(|l| eq(l))))
+        .or_else(|| items.iter().find(|s| s.langs.iter().any(|l| eq(l))))
 }
 
 impl Drop for SourceList {
@@ -169,60 +172,173 @@ fn select(spec: &str) -> Result<bool, String> {
     Ok(true)
 }
 
-fn app_ids(app: &NSRunningApplication) -> (String, String) {
-    let bundle = app.bundleIdentifier().map(|s| s.to_string()).unwrap_or_default();
-    let name = app.localizedName().map(|s| s.to_string()).unwrap_or_default();
-    (bundle, name)
+fn describe(app: &NSRunningApplication) -> App {
+    let ids = [app.bundleIdentifier(), app.localizedName()];
+    App { pid: app.processIdentifier(), ids: ids.into_iter().flatten().map(|s| s.to_string()).collect() }
 }
 
-fn handle(switcher: &Switcher, app: &NSRunningApplication) {
-    // Our own windows (e.g. About) must not change the layout.
-    if app.processIdentifier() as u32 == std::process::id() {
-        return;
+fn frontmost() -> Option<App> {
+    NSWorkspace::sharedWorkspace().frontmostApplication().map(|a| describe(&a))
+}
+
+/// Feeds system events to the `Switcher` and applies its decisions. Main thread only.
+/// `switcher` is never borrowed across a call into AppKit or Carbon.
+pub struct Runtime {
+    switcher: RefCell<Switcher>,
+    /// Fires when the pending layout is due (only with `delay_ms`).
+    timer: RefCell<Option<Retained<NSTimer>>>,
+    delay_ms: u64,
+    config_path: PathBuf,
+    verbose: bool,
+}
+
+impl Runtime {
+    fn paused(&self) -> bool {
+        self.switcher.borrow().paused()
     }
-    let (bundle, name) = app_ids(app);
-    switcher.on_activate(&[&bundle, &name], select);
+
+    fn set_paused(self: &Rc<Self>, paused: bool) {
+        self.switcher.borrow_mut().set_paused(paused);
+        self.cancel_timer();
+        if self.verbose {
+            eprintln!("keyninja: {}", if paused { "paused" } else { "resumed" });
+        }
+        if !paused && let Some(app) = frontmost() {
+            self.app_activated(&app);
+        }
+    }
+
+    fn app_activated(self: &Rc<Self>, app: &App) {
+        // Our own windows (e.g. About) must not change the layout.
+        if app.pid as u32 == std::process::id() {
+            return;
+        }
+        let outcome = self.switcher.borrow_mut().app_activated(app);
+        self.apply(outcome, app.label());
+    }
+
+    /// Checks whether the search panel has appeared or disappeared.
+    fn poll_search_panel(self: &Rc<Self>) {
+        let panel = visible_search_panel().map(|a| describe(&a));
+        if panel.is_some() == self.switcher.borrow().panel_visible() {
+            return;
+        }
+        let front = frontmost();
+        let (outcome, label) = match panel {
+            Some(panel) => {
+                let current = current_source_id();
+                let outcome = self.switcher.borrow_mut().panel_opened(&panel, front.as_ref(), current);
+                (outcome, panel.label())
+            }
+            None => (self.switcher.borrow_mut().panel_closed(front.as_ref()), "search panel closed".into()),
+        };
+        self.apply(outcome, label);
+    }
+
+    fn apply(self: &Rc<Self>, outcome: Outcome, label: String) {
+        if outcome != Outcome::Switch {
+            if self.verbose {
+                eprintln!("[{label}] {}", if self.paused() { "paused" } else { "ignored" });
+            }
+            if outcome == Outcome::Cancel {
+                self.cancel_timer();
+            }
+            return;
+        }
+        self.cancel_timer();
+        if self.delay_ms == 0 {
+            self.select_pending(&label);
+            return;
+        }
+        let this = self.clone();
+        let timer = start_timer(self.delay_ms as f64 / 1000.0, false, move || this.select_pending(&label));
+        *self.timer.borrow_mut() = Some(timer);
+    }
+
+    fn cancel_timer(&self) {
+        if let Some(timer) = self.timer.take() {
+            timer.invalidate();
+        }
+    }
+
+    fn select_pending(&self, label: &str) {
+        let Some(layout) = self.switcher.borrow_mut().take_pending() else {
+            return;
+        };
+        match select(&layout) {
+            Ok(changed) if self.verbose => {
+                eprintln!("[{label}] -> {layout}{}", if changed { "" } else { " (already active)" });
+            }
+            Ok(_) => {}
+            Err(e) => eprintln!("keyninja: [{label}] failed to switch to '{layout}': {e}"),
+        }
+    }
 }
 
-pub fn run(switcher: Switcher) -> Result<(), String> {
-    // Validate configured layouts up front so typos show up immediately.
+/// Schedules `f` on the main run loop, including while a menu or alert is open.
+fn start_timer(secs: f64, repeats: bool, f: impl Fn() + 'static) -> Retained<NSTimer> {
+    let block = RcBlock::new(move |_: NonNull<NSTimer>| f());
+    // SAFETY: the block is not Send, but it is created, run and released on the main
+    // thread only: all callers run there and the timer is added to the main run loop.
+    unsafe {
+        let timer = NSTimer::timerWithTimeInterval_repeats_block(secs, repeats, &block);
+        NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
+        timer
+    }
+}
+
+/// Warns about configured layouts that are not enabled, so typos show up immediately.
+fn check_layouts(config: &Config, verbose: bool) {
     let sources = SourceList::enabled();
-    let specs = switcher.config.default.iter().chain(switcher.config.rules.iter().map(|r| &r.layout));
-    for spec in specs {
+    for spec in config.default.iter().chain(config.rules.iter().map(|r| &r.layout)) {
         match sources.find(spec) {
-            Some(s) if switcher.verbose => eprintln!("keyninja: '{spec}' -> {} ({})", s.name, s.id),
+            Some(s) if verbose => eprintln!("keyninja: '{spec}' -> {} ({})", s.name, s.id),
             Some(_) => {}
             None => eprintln!("keyninja: warning: layout '{spec}' not found among enabled input sources (see `keyninja list`)"),
         }
     }
-    drop(sources);
+}
 
+pub fn run(config: Config, config_path: PathBuf, verbose: bool) -> Result<(), String> {
     let mtm = MainThreadMarker::new().ok_or("must run on the main thread")?;
+    // Held until the process exits.
+    let Some(_lock) = crate::agent::single_instance()? else {
+        eprintln!("keyninja: already running");
+        return Ok(());
+    };
+    check_layouts(&config, verbose);
+
     let app = NSApplication::sharedApplication(mtm);
     // Menu bar icon only: no Dock icon and no main menu.
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
 
-    let switcher = Rc::new(switcher);
-    let _menu = menubar::MenuBar::install(mtm, switcher.clone());
+    let runtime = Rc::new(Runtime {
+        delay_ms: config.delay_ms,
+        switcher: RefCell::new(Switcher::new(config)),
+        timer: RefCell::new(None),
+        config_path,
+        verbose,
+    });
+    let _menu = menubar::MenuBar::install(mtm, runtime.clone());
 
-    apply_frontmost(&switcher);
-    watch_launchers(switcher.clone());
+    if let Some(app) = frontmost() {
+        runtime.app_activated(&app);
+    }
+    let poll_runtime = runtime.clone();
+    let poll = start_timer(SEARCH_PANEL_POLL_SECS, true, move || poll_runtime.poll_search_panel());
+    poll.setTolerance(0.1);
 
-    let workspace = NSWorkspace::sharedWorkspace();
-    let observer_switcher = switcher.clone();
     let block = RcBlock::new(move |note: NonNull<NSNotification>| {
-        let switcher = &observer_switcher;
         let note = unsafe { note.as_ref() };
         let app = note
             .userInfo()
             .and_then(|info| unsafe { info.objectForKey(NSWorkspaceApplicationKey) })
             .and_then(|obj| obj.downcast::<NSRunningApplication>().ok());
         if let Some(app) = app {
-            handle(switcher, &app);
+            runtime.app_activated(&describe(&app));
         }
     });
-
-    let center = workspace.notificationCenter();
+    let center = NSWorkspace::sharedWorkspace().notificationCenter();
     let _observer = unsafe {
         center.addObserverForName_object_queue_usingBlock(
             Some(NSWorkspaceDidActivateApplicationNotification),
@@ -236,30 +352,31 @@ pub fn run(switcher: Switcher) -> Result<(), String> {
     Ok(())
 }
 
-/// Applies the matching rule to the current frontmost app.
-fn apply_frontmost(switcher: &Switcher) {
-    if let Some(app) = NSWorkspace::sharedWorkspace().frontmostApplication() {
-        handle(switcher, &app);
-    }
+/// Shows a startup error to a user who has no terminal to read it in.
+pub fn show_error(message: &str) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str("KeyNinja could not start"));
+    alert.setInformativeText(&NSString::from_str(message));
+    app.activate();
+    alert.runModal();
 }
 
-/// System search panels opened with Cmd+Space. They are non-activating panels,
-/// so no activation notification is posted when they appear. macOS 27 draws the
-/// Cmd+Space search bar from the Siri process (`com.apple.campo`); older versions
-/// use Spotlight.
-const LAUNCHERS: &[&str] = &["com.apple.campo", "com.apple.Spotlight"];
+/// The Cmd+Space search panel is drawn by the Siri process. It is a non-activating
+/// panel, so no activation notification is posted when it appears.
+const SEARCH_PANEL: &str = "com.apple.campo";
 
-/// How often the screen is checked for a launcher panel. Without Accessibility
-/// access there is no notification for these panels, so they are polled
-/// (one window list query costs about 0.5 ms).
-const LAUNCHER_POLL_SECS: f64 = 0.7;
+/// How often the screen is checked for the search panel. Without Accessibility
+/// access there is no notification for it, so it is polled.
+const SEARCH_PANEL_POLL_SECS: f64 = 0.7;
 
-/// Returns the launcher whose panel is on screen, if any.
-fn visible_launcher() -> Option<Retained<NSRunningApplication>> {
-    let apps: Vec<_> = LAUNCHERS
-        .iter()
-        .flat_map(|id| NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(id)).to_vec())
-        .collect();
+/// Returns the search panel process if its panel is on screen.
+fn visible_search_panel() -> Option<Retained<NSRunningApplication>> {
+    let apps = NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(SEARCH_PANEL)).to_vec();
     if apps.is_empty() {
         return None;
     }
@@ -292,52 +409,6 @@ fn visible_launcher() -> Option<Retained<NSRunningApplication>> {
     }
 }
 
-struct LauncherWatch {
-    switcher: Rc<Switcher>,
-    visible: Cell<bool>,
-}
-
-extern "C" fn launcher_tick(_timer: CFRunLoopTimerRef, info: *mut c_void) {
-    let watch = unsafe { &*(info as *const LauncherWatch) };
-    let launcher = visible_launcher();
-    if launcher.is_some() == watch.visible.get() {
-        return;
-    }
-    watch.visible.set(launcher.is_some());
-    match launcher {
-        // Treat the panel like an activated app. "com.apple.Spotlight" is added so
-        // that rules and the ignore list written for Spotlight keep working.
-        Some(app) => {
-            let (bundle, name) = app_ids(&app);
-            watch.switcher.on_activate(&[&bundle, &name, "com.apple.Spotlight"], select);
-        }
-        // Panel closed without switching apps: restore the layout of the app underneath.
-        None => apply_frontmost(&watch.switcher),
-    }
-}
-
-/// Starts polling for launcher panels on the main run loop. Runs for the whole process lifetime.
-fn watch_launchers(switcher: Rc<Switcher>) {
-    let watch = Box::into_raw(Box::new(LauncherWatch { switcher, visible: Cell::new(false) }));
-    let mut ctx = CFRunLoopTimerContext {
-        version: 0,
-        info: watch as *mut c_void,
-        retain: None,
-        release: None,
-        copyDescription: None,
-    };
-    let timer = CFRunLoopTimer::new(
-        unsafe { CFAbsoluteTimeGetCurrent() } + LAUNCHER_POLL_SECS,
-        LAUNCHER_POLL_SECS,
-        0,
-        0,
-        launcher_tick,
-        &mut ctx,
-    );
-    unsafe { CFRunLoopTimerSetTolerance(timer.as_concrete_TypeRef(), 0.1) };
-    CFRunLoop::get_main().add_timer(&timer, unsafe { kCFRunLoopCommonModes });
-}
-
 pub fn list() -> Result<(), String> {
     let current = current_source_id().unwrap_or_default();
     let sources = SourceList::enabled();
@@ -354,111 +425,27 @@ pub fn list() -> Result<(), String> {
     Ok(())
 }
 
-const AGENT_LABEL: &str = "com.keyninja.agent";
-
-fn agent_plist_path() -> std::path::PathBuf {
-    let home = std::env::var_os("HOME").unwrap_or_default();
-    Path::new(&home).join("Library/LaunchAgents").join(format!("{AGENT_LABEL}.plist"))
-}
-
-fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
-}
-
-fn launchctl(args: &[&str]) -> Result<(), String> {
-    let st = std::process::Command::new("launchctl")
-        .args(args)
-        .status()
-        .map_err(|e| format!("launchctl: {e}"))?;
-    if st.success() { Ok(()) } else { Err(format!("launchctl {} failed with {st}", args.join(" "))) }
-}
-
-fn gui_domain() -> String {
-    let uid = std::process::Command::new("id")
-        .arg("-u")
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_string())
-        .unwrap_or_else(|| "501".into());
-    format!("gui/{uid}")
-}
-
-/// LaunchAgent definition. launchd restarts KeyNinja only after a crash
-/// (non-zero exit); "Quit KeyNinja" exits with 0 and stays quit.
-fn agent_plist(exe: &Path, config: &Path) -> String {
-    format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key><string>{AGENT_LABEL}</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>{}</string>
-        <string>run</string>
-        <string>-c</string>
-        <string>{}</string>
-    </array>
-    <key>RunAtLoad</key><true/>
-    <key>KeepAlive</key>
-    <dict>
-        <key>SuccessfulExit</key><false/>
-    </dict>
-    <key>ProcessType</key><string>Interactive</string>
-    <key>StandardErrorPath</key><string>/tmp/keyninja.log</string>
-</dict>
-</plist>
-"#,
-        xml_escape(&exe.to_string_lossy()),
-        xml_escape(&config.to_string_lossy())
-    )
-}
-
-pub fn install(config: &Path) -> Result<(), String> {
-    crate::config::load_or_create(config)?;
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let plist = agent_plist(&exe, config);
-    let path = agent_plist_path();
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    let domain = gui_domain();
-    let _ = launchctl(&["bootout", &format!("{domain}/{AGENT_LABEL}")]);
-    std::fs::write(&path, plist).map_err(|e| format!("{}: {e}", path.display()))?;
-    launchctl(&["bootstrap", &domain, &path.to_string_lossy()])?;
-    println!("Autostart installed: {}\nLog: /tmp/keyninja.log", path.display());
-    Ok(())
-}
-
-pub fn uninstall() -> Result<(), String> {
-    let path = agent_plist_path();
-    let _ = launchctl(&["bootout", &format!("{}/{AGENT_LABEL}", gui_domain())]);
-    if path.exists() {
-        std::fs::remove_file(&path).map_err(|e| e.to_string())?;
-    }
-    println!("Autostart removed");
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
-    use std::process::{Command, Stdio};
+
+    fn source(id: &str, name: &str, langs: &[&str]) -> Source {
+        let langs = langs.iter().map(|l| l.to_string()).collect();
+        Source { raw: std::ptr::null(), id: id.into(), name: name.into(), langs }
+    }
 
     #[test]
-    fn agent_plist_restarts_only_after_crash() {
-        let plist = agent_plist(Path::new("/Apps/Key & Ninja/keyninja"), Path::new("/tmp/<cfg>.toml"));
-        let mut child = Command::new("plutil")
-            .args(["-extract", "KeepAlive.SuccessfulExit", "raw", "-o", "-", "-"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child.stdin.take().unwrap().write_all(plist.as_bytes()).unwrap();
-        let out = child.wait_with_output().unwrap();
-        assert!(out.status.success(), "invalid plist:\n{plist}");
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "false");
+    fn find_prefers_id_then_name_then_primary_language() {
+        let items = [
+            source("layout.German", "German", &["de", "en"]),
+            source("layout.ABC", "ABC", &["en", "de"]),
+            source("layout.Odd", "de", &["fr", "nl"]),
+        ];
+        let id = |spec| find(&items, spec).map(|s| s.id.as_str());
+        assert_eq!(id("LAYOUT.abc"), Some("layout.ABC"));
+        assert_eq!(id("de"), Some("layout.Odd"));
+        assert_eq!(id("en"), Some("layout.ABC"));
+        assert_eq!(id("nl"), Some("layout.Odd"));
+        assert_eq!(id("ru"), None);
     }
 }

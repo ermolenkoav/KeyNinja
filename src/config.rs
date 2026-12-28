@@ -1,26 +1,28 @@
 use serde::Deserialize;
+use std::fs::OpenOptions;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_CONFIG: &str = r#"# KeyNinja configuration
 #
 # A layout can be specified as:
-#   macOS: a language code ("en", "ru", "de"...), a layout name ("ABC", "Russian - PC")
-#          or a full input source ID ("com.apple.keylayout.Russian").
-#          Run `keyninja list` to see what is available.
-#   Linux (X11): a layout or language code ("en"/"us", "ru", "de"...) or an XKB group number ("0", "1").
+#   a language code ("en", "ru", "de"...), a layout name ("ABC", "Russian - PC")
+#   or a full input source ID ("com.apple.keylayout.Russian").
+#   Run `keyninja list` to see what is available.
 
 # Layout used for every app that does not match a rule.
 default = "en"
 
-# Delay before switching, in ms (increase to 50-150 if an app overrides the layout itself).
+# Delay before switching, in ms (increase to 50-150 if an app overrides the layout itself; 2000 at most).
 delay_ms = 0
 
 # Apps where KeyNinja leaves the layout alone.
-# ignore = ["com.apple.Spotlight", "Raycast", "Alfred"]
+# "com.apple.campo" is the Cmd+Space search panel.
+# ignore = ["com.apple.campo", "Raycast", "Alfred"]
 ignore = []
 
 # Rules. Each entry in `apps` is matched case-insensitively as a substring against
-# the bundle id and app name (macOS) or the window's WM_CLASS (Linux).
+# the bundle id and app name.
 # The first matching rule wins.
 [[rule]]
 apps = ["telegram", "mattermost"]
@@ -31,6 +33,9 @@ layout = "ru"
 # apps = ["com.example.GermanApp"]
 # layout = "de"
 "#;
+
+/// Upper bound for `delay_ms`; anything longer is certainly a typo.
+const MAX_DELAY_MS: u64 = 2000;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -60,12 +65,16 @@ pub enum Action<'a> {
 
 impl Config {
     pub fn parse(text: &str) -> Result<Self, String> {
-        toml::from_str(text).map_err(|e| e.to_string())
+        let config: Self = toml::from_str(text).map_err(|e| e.to_string())?;
+        if config.delay_ms > MAX_DELAY_MS {
+            return Err(format!("delay_ms must be at most {MAX_DELAY_MS}, got {}", config.delay_ms));
+        }
+        Ok(config)
     }
 
-    /// `ids` are all identifiers of the app (bundle id, name, WM_CLASS...).
-    pub fn action_for(&self, ids: &[&str]) -> Action<'_> {
-        let ids: Vec<String> = ids.iter().map(|s| s.to_lowercase()).collect();
+    /// `ids` are all identifiers of the app (bundle id, name).
+    pub fn action_for(&self, ids: &[impl AsRef<str>]) -> Action<'_> {
+        let ids: Vec<String> = ids.iter().map(|s| s.as_ref().to_lowercase()).collect();
         let hit = |pattern: &String| {
             let p = pattern.to_lowercase();
             !p.is_empty() && ids.iter().any(|id| id.contains(&p))
@@ -95,12 +104,17 @@ pub fn default_path() -> PathBuf {
 
 /// Loads the config, creating it with default contents if it does not exist.
 pub fn load_or_create(path: &Path) -> Result<Config, String> {
-    if !path.exists() {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    // `create_new` never overwrites an existing file.
+    match OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(mut file) => {
+            file.write_all(DEFAULT_CONFIG.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
+            eprintln!("keyninja: created config {}", path.display());
         }
-        std::fs::write(path, DEFAULT_CONFIG).map_err(|e| format!("{}: {e}", path.display()))?;
-        eprintln!("keyninja: created config {}", path.display());
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(format!("{}: {e}", path.display())),
     }
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     Config::parse(&text).map_err(|e| format!("{}: {e}", path.display()))
@@ -114,7 +128,6 @@ mod tests {
     fn default_config_rules() {
         let c = Config::parse(DEFAULT_CONFIG).unwrap();
         assert_eq!(c.action_for(&["ru.keepcoder.Telegram", "Telegram"]), Action::Switch("ru"));
-        assert_eq!(c.action_for(&["telegram-desktop", "TelegramDesktop"]), Action::Switch("ru"));
         assert_eq!(c.action_for(&["Mattermost.Desktop", "Mattermost"]), Action::Switch("ru"));
         assert_eq!(c.action_for(&["com.apple.Safari", "Safari"]), Action::Switch("en"));
     }
@@ -123,5 +136,31 @@ mod tests {
     fn ignore_wins() {
         let c = Config::parse("default = \"en\"\nignore = [\"raycast\"]").unwrap();
         assert_eq!(c.action_for(&["com.raycast.macos", "Raycast"]), Action::Nothing);
+    }
+
+    #[test]
+    fn first_matching_rule_wins() {
+        let c = Config::parse(
+            "[[rule]]\napps = [\"code\"]\nlayout = \"en\"\n[[rule]]\napps = [\"xcode\"]\nlayout = \"ru\"",
+        )
+        .unwrap();
+        assert_eq!(c.action_for(&["Xcode"]), Action::Switch("en"));
+        assert_eq!(c.action_for(&["Safari"]), Action::Nothing);
+    }
+
+    #[test]
+    fn delay_is_limited() {
+        assert!(Config::parse("delay_ms = 2000").is_ok());
+        assert!(Config::parse("delay_ms = 2001").is_err());
+    }
+
+    #[test]
+    fn existing_config_is_not_overwritten() {
+        let dir = std::env::temp_dir().join(format!("keyninja-test-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        assert_eq!(load_or_create(&path).unwrap().default.as_deref(), Some("en"));
+        std::fs::write(&path, "default = \"de\"").unwrap();
+        assert_eq!(load_or_create(&path).unwrap().default.as_deref(), Some("de"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

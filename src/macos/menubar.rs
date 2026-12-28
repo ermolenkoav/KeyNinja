@@ -1,6 +1,6 @@
 //! Menu bar icon: pause/resume, About, Quit.
 
-use crate::Switcher;
+use super::Runtime;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
@@ -17,7 +17,7 @@ const MENUBAR_ICON: &[u8] = include_bytes!("../../assets/menubar.png");
 const APP_ICON: &[u8] = include_bytes!("../../assets/DonStrike.ico");
 
 pub struct Ivars {
-    switcher: Rc<Switcher>,
+    runtime: Rc<Runtime>,
     status_item: Retained<NSStatusItem>,
     state_item: Retained<NSMenuItem>,
     pause_item: Retained<NSMenuItem>,
@@ -35,16 +35,9 @@ define_class!(
     impl MenuBar {
         #[unsafe(method(togglePause:))]
         fn toggle_pause(&self, _sender: Option<&AnyObject>) {
-            let sw = &self.ivars().switcher;
-            let paused = !sw.paused.get();
-            sw.paused.set(paused);
-            if sw.verbose {
-                eprintln!("keyninja: {}", if paused { "paused" } else { "resumed" });
-            }
+            let runtime = &self.ivars().runtime;
+            runtime.set_paused(!runtime.paused());
             self.refresh();
-            if !paused {
-                super::apply_frontmost(sw);
-            }
         }
 
         #[unsafe(method(showAbout:))]
@@ -59,7 +52,7 @@ define_class!(
                  when the active application changes.\n\n\
                  Config file:\n{}",
                 env!("CARGO_PKG_VERSION"),
-                self.ivars().switcher.config_path.display()
+                self.ivars().runtime.config_path.display()
             );
             alert.setInformativeText(&NSString::from_str(&info));
             if let Some(icon) = image(APP_ICON) {
@@ -93,7 +86,7 @@ fn menu_item(mtm: MainThreadMarker, title: &str, action: Option<objc2::runtime::
 }
 
 impl MenuBar {
-    pub fn install(mtm: MainThreadMarker, switcher: Rc<Switcher>) -> Retained<Self> {
+    pub fn install(mtm: MainThreadMarker, runtime: Rc<Runtime>) -> Retained<Self> {
         let status_item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
         if let Some(button) = status_item.button(mtm) {
             match image(MENUBAR_ICON) {
@@ -113,7 +106,7 @@ impl MenuBar {
         let quit_item = menu_item(mtm, "Quit KeyNinja", Some(sel!(quit:)), "q");
 
         let this = Self::alloc(mtm).set_ivars(Ivars {
-            switcher,
+            runtime,
             status_item: status_item.clone(),
             state_item: state_item.clone(),
             pause_item: pause_item.clone(),
@@ -140,7 +133,7 @@ impl MenuBar {
 
     fn refresh(&self) {
         let iv = self.ivars();
-        let paused = iv.switcher.paused.get();
+        let paused = iv.runtime.paused();
         let (state, action, tip) = if paused {
             ("KeyNinja: Paused", "Resume", "KeyNinja is paused")
         } else {
